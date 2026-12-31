@@ -333,6 +333,57 @@ echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'"
                                   (map-elt client :instance-count))))
       (should-not disconnects))))
 
+(ert-deftest acp-test-handler-error-fails-its-request ()
+  "Fail a request whose response handler signals an error, then report it."
+  (acp-test--with-agent
+      "while read line; do n=$((n+1)); \
+echo \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$n,\\\"result\\\":{}}\"; done"
+    (let ((debug-on-error nil)
+          (events nil))
+      (acp-subscribe-to-handler-errors
+       :client client
+       :on-handler-error (lambda (detail) (push (list 'reported detail) events)))
+      (acp-send-request :client client
+                        :request '((:method . "initialize"))
+                        :on-success (lambda (_acp-response) (error "First marker"))
+                        :on-failure (lambda (acp-error _raw-message)
+                                      (push (list 'failed (map-elt acp-error 'message))
+                                            events)))
+      (acp-test--wait-until (lambda () (= (length events) 2)))
+      (should (equal (nreverse events)
+                     '((failed "First marker") (reported "First marker"))))
+      (should (string-search "response handler failed: First marker"
+                             (acp-test--diagnostics)))
+      ;; Both callbacks signaling reports both, and later messages still route.
+      (setq events nil)
+      (acp-send-request :client client
+                        :request '((:method . "session/new"))
+                        :on-success (lambda (_acp-response) (error "Second marker"))
+                        :on-failure (lambda (_acp-error _raw-message)
+                                      (error "Third marker")))
+      (acp-test--wait-until (lambda () (= (length events) 2)))
+      (should (equal (nreverse events)
+                     '((reported "Third marker") (reported "Second marker"))))
+      (let ((replied nil))
+        (acp-send-request :client client
+                          :request '((:method . "session/prompt"))
+                          :on-success (lambda (_acp-response) (setq replied t)))
+        (acp-test--wait-until (lambda () replied))))))
+
+(ert-deftest acp-test-erroring-subscriber-is-contained ()
+  "Keep routing when the handlers told of an error signal one themselves."
+  (acp-test--with-agent
+      "read line; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'"
+    (let ((debug-on-error nil))
+      (acp-subscribe-to-handler-errors
+       :client client :on-handler-error (lambda (_detail) (error "Boom")))
+      (acp-subscribe-to-disconnects
+       :client client :on-disconnect (lambda (_detail) (error "Boom")))
+      (acp-send-request :client client
+                        :request '((:method . "initialize"))
+                        :on-success (lambda (_acp-response) (error "Boom")))
+      (acp-test--wait-until (lambda () disconnects)))))
+
 (ert-deftest acp-test-shutdown-releases-client-whose-process-exited ()
   "Release handlers and buffers even when the process already exited."
   (let ((client (acp-test--exited-client)))

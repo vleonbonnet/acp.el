@@ -87,6 +87,7 @@ unless overridden by them.  For example:
   - `acp-subscribe-to-requests'
   - `acp-subscribe-to-errors'
   - `acp-subscribe-to-disconnects'
+  - `acp-subscribe-to-handler-errors'
 
 COMMAND is the binary or command-line utility to invoke.
 COMMAND-PARAMS is a list of strings for command arguments.
@@ -114,6 +115,7 @@ the error is logged."
         (cons :request-handlers ())
         (cons :error-handlers ())
         (cons :disconnect-handlers ())
+        (cons :handler-error-handlers ())
         (cons :request-sender (or request-sender #'acp--request-sender))
         (cons :notification-sender (or notification-sender #'acp--notification-sender))
         (cons :request-resolver (or request-resolver #'acp--request-resolver))
@@ -371,12 +373,21 @@ its process any more, as after `acp-shutdown'."
     (when (eq process (map-elt client :process))
       (unwind-protect
           (acp--fail-pending-requests :client client :event event)
-        (dolist (handler (map-elt client :disconnect-handlers))
-          (condition-case-unless-debug err
-              (funcall handler detail)
-            (error
-             (acp--log client "DISCONNECT HANDLER ERROR"
-                       "Failed with error: %S" err))))))))
+        (acp--run-handlers :client client
+                           :handlers (map-elt client :disconnect-handlers)
+                           :argument detail
+                           :label "DISCONNECT HANDLER ERROR")))))
+
+(cl-defun acp--run-handlers (&key client handlers argument label)
+  "Call each of CLIENT's HANDLERS with ARGUMENT, logging errors under LABEL.
+
+Contained, as handlers run while routing messages, which an error would
+unwind out of."
+  (dolist (handler handlers)
+    (condition-case-unless-debug err
+        (funcall handler argument)
+      (error
+       (acp--log client label "Failed with error: %S" err)))))
 
 (defun acp--release-stderr-buffer (buffer)
   "Kill BUFFER, an ended agent's stderr, once nothing writes to it."
@@ -414,7 +425,40 @@ agent over the wire.  Code -32603 is JSON-RPC's \"Internal error\"."
               (funcall callback error-data))
           (error
            (acp--log client "RESPONSE HANDLER ERROR"
-                     "Failed with error: %S" err)))))))
+                     "Failed with error: %S" err)
+           (acp--handler-failed :client client :err err)))))))
+
+(cl-defun acp--handler-failed (&key client err)
+  "Record ERR, signaled by a handler of CLIENT's responses, and report it.
+
+Goes to the diagnostics buffer, then to the handlers subscribed with
+`acp-subscribe-to-handler-errors'."
+  (let ((detail (error-message-string err))
+        (context-buffer (map-elt client :context-buffer)))
+    (acp--log-diagnostic
+     (format "\n%s %s shell=%s: response handler failed: %s\n"
+             (format-time-string "%FT%T%z")
+             (map-elt client :command)
+             (and (buffer-live-p context-buffer) (buffer-name context-buffer))
+             detail))
+    (acp--run-handlers :client client
+                       :handlers (map-elt client :handler-error-handlers)
+                       :argument detail
+                       :label "HANDLER ERROR HANDLER ERROR")))
+
+(cl-defun acp--fail-handled-response (&key client incoming-response message err)
+  "Fail the request behind INCOMING-RESPONSE, whose handler signaled ERR.
+
+A request CLIENT can't handle the response of, MESSAGE, is as good as
+refused by the agent.  Its caller waits for one of the two callbacks,
+and would wait forever once :on-success was cut short."
+  (when (map-elt incoming-response :on-failure)
+    (acp--call-request-failure
+     :client client
+     :incoming-response incoming-response
+     :error-data (acp--make-internal-error (error-message-string err))
+     :message message))
+  (acp--handler-failed :client client :err err))
 
 (cl-defun acp--fail-pending-requests (&key client event)
   "Invoke `:on-failure' for any pending requests on CLIENT.
@@ -537,17 +581,42 @@ make a new one."
     (error ":client is required"))
   (unless on-disconnect
     (error ":on-disconnect is required"))
-  (let ((handlers (map-elt client :disconnect-handlers)))
-    (push (lambda (detail)
-            (with-temp-buffer ;; Fallback to a temp buffer
-              (with-current-buffer (or (when (buffer-live-p buffer)
-                                         buffer)
-                                       (when (buffer-live-p (map-elt client :context-buffer))
-                                         (map-elt client :context-buffer))
-                                       (current-buffer))
-                (funcall on-disconnect detail))))
-          handlers)
-    (map-put! client :disconnect-handlers handlers)))
+  (acp--subscribe :client client :key :disconnect-handlers
+                  :handler on-disconnect :buffer buffer))
+
+(cl-defun acp-subscribe-to-handler-errors (&key client on-handler-error buffer)
+  "Subscribe to errors signaled by the handlers of CLIENT's responses.
+
+ON-HANDLER-ERROR is of the form: (lambda (detail))
+
+and invoked with BUFFER as current.  DETAIL is the error's message, for
+example:
+
+  \"Wrong type argument: stringp, nil\"
+
+A request whose :on-success signals an error fails first, so its
+:on-failure runs before ON-HANDLER-ERROR.  That covers most callers:
+subscribe to also hear of a request that has no :on-failure, or one
+whose :on-failure signals an error too."
+  (unless client
+    (error ":client is required"))
+  (unless on-handler-error
+    (error ":on-handler-error is required"))
+  (acp--subscribe :client client :key :handler-error-handlers
+                  :handler on-handler-error :buffer buffer))
+
+(cl-defun acp--subscribe (&key client key handler buffer)
+  "Add HANDLER to CLIENT's handlers under KEY, invoked with BUFFER as current."
+  (map-put! client key
+            (cons (lambda (argument)
+                    (with-temp-buffer ;; Fallback to a temp buffer
+                      (with-current-buffer (or (when (buffer-live-p buffer)
+                                                 buffer)
+                                               (when (buffer-live-p (map-elt client :context-buffer))
+                                                 (map-elt client :context-buffer))
+                                               (current-buffer))
+                        (funcall handler argument))))
+                  (map-elt client key))))
 
 (cl-defun acp-shutdown (&key client)
   "Shutdown ACP CLIENT and release resources.
@@ -559,6 +628,7 @@ never started) is still fully released.  Safe to call repeatedly."
     (error ":client is required"))
   (map-put! client :error-handlers nil)
   (map-put! client :disconnect-handlers nil)
+  (map-put! client :handler-error-handlers nil)
   (map-put! client :notification-handlers nil)
   (map-put! client :request-handlers nil)
   (map-put! client :pending-requests nil)
@@ -1180,7 +1250,11 @@ ON-REQUEST is of the form (lambda (request))."
                    (funcall (map-elt incoming-response :on-success) .result)
                  (error
                   (acp--log client "RESPONSE HANDLER ERROR"
-                            "Failed with error: %S" err)))))
+                            "Failed with error: %S" err)
+                  (acp--fail-handled-response :client client
+                                              :incoming-response incoming-response
+                                              :message message
+                                              :err err)))))
          ;; TODO: Consolidate serialization.
          (acp--log client nil "Unhandled result:\n\n%s" message))
        t)
