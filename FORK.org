@@ -1,0 +1,47 @@
+#+title: Changes of this fork
+
+This fork of [[https://github.com/xenodium/acp.el][xenodium/acp.el]] adds the changes below, one commit each, on top of upstream's history. They tell a caller what happens to the agent's process and to the responses its handlers receive. None has an option.
+
+[[https://github.com/vleonbonnet/agent-shell][vleonbonnet/agent-shell]] needs this fork. It uses both subscriptions below to reconnect a shell whose agent exited. This fork needs nothing from it. The tests of upstream's =agent-shell= pass with this fork too.
+
+* Installation
+
+With Elpaca:
+
+#+begin_src elisp
+(use-package acp
+  :ensure (:host github :repo "vleonbonnet/acp.el"))
+#+end_src
+
+* An ended client stays ended
+
+A client whose process had exited looked like one that never started. The next request then started a new process, which received that request without ever being initialized.
+
+A client now starts one process at most. ~acp-send-request~ and ~acp-send-notification~ signal an error on a client whose process ended. Call ~acp-shutdown~ on it, and make a new client.
+
+* An agent that exits is reported
+
+An agent that exited between two requests left no trace: its stderr buffer was killed with it, and nothing told the caller.
+
+- ~acp-subscribe-to-disconnects~ calls a function when the process ends without ~acp-shutdown~. The function gets one line that says how the process ended, with its exit code.
+- The buffer =*ACP diagnostics*= keeps that line and the last stderr of the process. The package never displays the buffer. It holds 262144 characters at most, and 65536 characters of stderr for each process.
+
+An agent may exit right after its last messages. So the messages that are still in the queue are delivered first, then the pending requests fail, then the subscribed functions run. A final response completes its request rather than failing it. A process that its client no longer uses changes nothing for the client.
+
+Stderr has a process of its own in Emacs, which may end after the agent. The buffer of stderr is therefore killed once both have ended, and stderr that comes late goes to the diagnostics too.
+
+* An error in a response handler fails the request
+
+An error that ~:on-success~ signaled was only logged, and logging is off by default. The caller then waited forever for one of its two functions. For example, a shell stayed at "starting" for hours, because the function that handled the response to =session/resume= called another one with an argument that no longer existed.
+
+Such a request now fails as if the agent had refused it: ~:on-failure~ is called with the message of the error. The error also goes to =*ACP diagnostics*=.
+
+~acp-subscribe-to-handler-errors~ calls a function for each of these errors. It is needed for a request without ~:on-failure~, or whose ~:on-failure~ signals an error as well.
+
+* Tests
+
+Run the tests of upstream and of the fork with:
+
+#+begin_src sh
+emacs -Q --batch -L . -l tests/acp-test.el -f ert-run-tests-batch-and-exit
+#+end_src
