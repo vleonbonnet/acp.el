@@ -359,6 +359,27 @@ echo ready > %1$s; while :; do sleep 0.05; done"
                  (funcall maker :session-id "s1" :cwd "/tmp/")
                  '(:params systemPrompt)))))
 
+;; https://agentclientprotocol.com/rfds/session-cursors
+(ert-deftest acp-test-session-cursors ()
+  "Declare the cursors capability and fork at a cursor only when asked to."
+  (should (string-match-p
+           (regexp-quote "\"session\":{\"cursors\":{}}")
+           (acp--serialize-json
+            (map-elt (acp-make-initialize-request :protocol-version 1
+                                                  :session-cursors-capability t)
+                     :params))))
+  (should-not (map-nested-elt (acp-make-initialize-request :protocol-version 1)
+                              '(:params clientCapabilities session)))
+  (should (equal (map-nested-elt
+                  (acp-make-session-fork-request :session-id "s1" :cwd "/tmp/"
+                                                 :cursor-id "after:e1")
+                  '(:params cursorId))
+                 "after:e1"))
+  (should-not (map-contains-key
+               (map-elt (acp-make-session-fork-request :session-id "s1" :cwd "/tmp/")
+                        :params)
+               'cursorId)))
+
 (defun acp-test--captured-filter (client)
   "Start CLIENT with a stubbed process and return its `:filter'."
   (let (filter)

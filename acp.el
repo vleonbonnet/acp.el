@@ -617,7 +617,8 @@ When non-nil SYNC, send notification synchronously."
                                             read-text-file-capability
                                             write-text-file-capability
                                             elicitation-form-capability
-                                            elicitation-url-capability)
+                                            elicitation-url-capability
+                                            session-cursors-capability)
   "Instantiate an \"initialize\" request.
 
 PROTOCOL-VERSION is the version of the ACP protocol to use.
@@ -631,6 +632,9 @@ ELICITATION-FORM-CAPABILITY is a boolean indicating if the client
 can render \"form\" elicitations.
 ELICITATION-URL-CAPABILITY is a boolean indicating if the client
 can render \"url\" elicitations.
+SESSION-CURSORS-CAPABILITY is a boolean indicating if the client
+handles \"cursor_update\" session updates (unstable, see
+https://agentclientprotocol.com/rfds/session-cursors).
 
 See https://agentclientprotocol.com/protocol/schema#initializerequest
 and https://agentclientprotocol.com/protocol/schema#initializeresponse."
@@ -652,7 +656,9 @@ and https://agentclientprotocol.com/protocol/schema#initializeresponse."
                                               . (,@(when elicitation-form-capability
                                                      '((form . nil)))
                                                  ,@(when elicitation-url-capability
-                                                     '((url . nil)))))))))))))
+                                                     '((url . nil)))))))
+                                       ,@(when session-cursors-capability
+                                           '((session . ((cursors . nil)))))))))))
 
 (cl-defun acp-make-authenticate-request (&key method-id method)
   "Instantiate an \"authenticate\" request.
@@ -802,10 +808,13 @@ See https://agentclientprotocol.com/rfds/session-resume."
                 ,@(when meta `((_meta . ,meta)))
                 ,@(acp--make-system-prompt-param :system-prompt system-prompt)))))
 
-(cl-defun acp-make-session-fork-request (&key session-id cwd mcp-servers meta system-prompt)
+(cl-defun acp-make-session-fork-request (&key session-id cursor-id cwd mcp-servers meta system-prompt)
   "Instantiate a \"session/fork\" request.
 
 SESSION-ID is the ID of the session to fork from.
+CURSOR-ID is an optional session cursor to fork at, as announced by a
+\"cursor_update\" with the `fork' capability.  Without it, the whole
+session is forked.
 CWD is the current working directory for the forked session.
 MCP-SERVERS is an optional list of MCP servers to use.
 META is an optional alist of metadata to pass to the agent.
@@ -826,6 +835,7 @@ See https://agentclientprotocol.com/rfds/session-fork."
     (error ":cwd is required"))
   `((:method . "session/fork")
     (:params . ((sessionId . ,session-id)
+                ,@(when cursor-id `((cursorId . ,cursor-id)))
                 ;; directory-file-name removes any trailing /
                 (cwd . ,(directory-file-name (expand-file-name cwd)))
                 (mcpServers . ,(or mcp-servers []))
