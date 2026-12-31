@@ -86,6 +86,7 @@ unless overridden by them.  For example:
   - `acp-subscribe-to-notifications'
   - `acp-subscribe-to-requests'
   - `acp-subscribe-to-errors'
+  - `acp-subscribe-to-disconnects'
 
 COMMAND is the binary or command-line utility to invoke.
 COMMAND-PARAMS is a list of strings for command arguments.
@@ -112,6 +113,7 @@ the error is logged."
         (cons :notification-handlers ())
         (cons :request-handlers ())
         (cons :error-handlers ())
+        (cons :disconnect-handlers ())
         (cons :request-sender (or request-sender #'acp--request-sender))
         (cons :notification-sender (or notification-sender #'acp--notification-sender))
         (cons :request-resolver (or request-resolver #'acp--request-resolver))
@@ -122,6 +124,17 @@ the error is logged."
   "Return non-nil if CLIENT process has been started."
   (and (map-elt client :process)
        (process-live-p (map-elt client :process))))
+
+(defconst acp--diagnostics-buffer-name "*ACP diagnostics*"
+  "Name of the buffer keeping how agents ended, and their last stderr.
+
+Shared by all clients and never displayed, so it outlives them.")
+
+(defvar acp--diagnostics-max-chars 262144
+  "Maximum size of the diagnostics buffer, in characters.")
+
+(defvar acp--stderr-max-chars 65536
+  "Maximum stderr kept for each agent process, in characters.")
 
 (cl-defun acp--start-client (&key client)
   "Start CLIENT."
@@ -143,6 +156,8 @@ the error is logged."
          (message-queue nil)
          (message-queue-busy nil)
          (drain-queue nil)
+         (end-process nil)
+         (ended nil)
          (process-environment (append (map-elt client :environment-variables)
                                       process-environment))
          (stderr-buffer (get-buffer-create (format "acp-client-stderr(%s)-%s"
@@ -155,6 +170,10 @@ the error is logged."
                         (start 0)
                         pos)
                     (acp--log client "STDERR" "%s" (string-trim raw-output))
+                    ;; Stderr read before the exit is reported with it,
+                    ;; and what comes later follows.
+                    (when ended
+                      (acp--log-diagnostic raw-output))
                     ;; Stderr arrives in arbitrary chunks.  Hold back any
                     ;; partial line until its newline arrives (or the
                     ;; process exits), so handlers get whole lines.
@@ -168,7 +187,11 @@ the error is logged."
                        :client client
                        :line (substring pending-stderr start (1+ pos)))
                       (setq start (1+ pos)))
-                    (setq pending-stderr (substring pending-stderr start))))
+                    (setq pending-stderr (substring pending-stderr start))
+                    (when (> (buffer-size) acp--stderr-max-chars)
+                      (let ((inhibit-modification-hooks t))
+                        (delete-region (point-min)
+                                       (- (point-max) acp--stderr-max-chars))))))
                 nil t))
     ;; Drains the queue in order, resetting the busy flag via
     ;; `unwind-protect' and rescheduling itself when messages are left
@@ -238,6 +261,24 @@ the error is logged."
                 (if message-queue
                     (run-at-time (if deferred 0.05 0) nil drain-queue)
                   (setq message-queue-busy nil))))))
+    ;; The agent may exit right after its last messages, so those still
+    ;; queued are routed first: a final response completes its request,
+    ;; rather than failing it.  Nothing queued matters to a process the
+    ;; client no longer uses.
+    (setq end-process
+          (lambda (process event)
+            (cond (ended)
+                  ((and (eq process (map-elt client :process))
+                        (or message-queue message-queue-busy))
+                   (run-at-time 0.01 nil end-process process event))
+                  (t
+                   (setq ended t)
+                   (unwind-protect
+                       (acp--process-ended :client client
+                                           :process process
+                                           :event event
+                                           :stderr-buffer stderr-buffer)
+                     (acp--release-stderr-buffer stderr-buffer))))))
     (let ((process (make-process
                     :name (format "acp-client(%s)-%s"
                                   (map-elt client :command)
@@ -279,11 +320,69 @@ the error is logged."
                                    :client client
                                    :line pending-stderr)
                                   (setq pending-stderr ""))
-                                (when (buffer-live-p stderr-buffer)
-                                  (kill-buffer stderr-buffer))
-                                (when (memq (process-status process) '(exit signal))
-                                  (acp--fail-pending-requests :client client :event event))))))
+                                (when (memq (process-status process)
+                                            '(exit signal failed closed))
+                                  (funcall end-process process event))))))
+      ;; Stderr has a process of its own, which may still hold the
+      ;; agent's last words once the agent exited.
+      (when-let* ((reader (get-buffer-process stderr-buffer)))
+        (set-process-query-on-exit-flag reader nil)
+        (set-process-sentinel reader (lambda (_reader _event)
+                                       (when ended
+                                         (acp--release-stderr-buffer stderr-buffer)))))
       (map-put! client :process process))))
+
+(defun acp--log-diagnostic (text)
+  "Append TEXT to the diagnostics buffer, dropping its oldest text when full.
+
+Unlike the log, kept whether or not `acp-logging-enabled' is set, since
+nobody expects the failure it explains.  For example:
+
+  2026-01-31T10:20:30+0000 my-agent pid=123 shell=*shell*: Adapter
+  disconnected: exited abnormally with code 1 (exit 1)
+  Error: Cannot find module"
+  (with-current-buffer (get-buffer-create acp--diagnostics-buffer-name)
+    (let ((inhibit-read-only t))
+      (goto-char (point-max))
+      (insert text)
+      (when (> (buffer-size) acp--diagnostics-max-chars)
+        (delete-region (point-min) (- (point-max) acp--diagnostics-max-chars))))))
+
+(cl-defun acp--process-ended (&key client process event stderr-buffer)
+  "Record that PROCESS ended with EVENT, then tell CLIENT.
+
+STDERR-BUFFER's text goes to the diagnostics buffer.  CLIENT's pending
+requests fail and its disconnect handlers run, unless PROCESS is not
+its process any more, as after `acp-shutdown'."
+  (let ((detail (format "Adapter disconnected: %s (exit %s)"
+                        (string-trim event) (process-exit-status process)))
+        (context-buffer (map-elt client :context-buffer)))
+    (acp--log-diagnostic
+     (format "\n%s %s pid=%s shell=%s: %s\n%s"
+             (format-time-string "%FT%T%z")
+             (map-elt client :command)
+             (process-id process)
+             (and (buffer-live-p context-buffer) (buffer-name context-buffer))
+             detail
+             (if (buffer-live-p stderr-buffer)
+                 (with-current-buffer stderr-buffer
+                   (buffer-substring-no-properties (point-min) (point-max)))
+               "[stderr was already unavailable]\n")))
+    (when (eq process (map-elt client :process))
+      (unwind-protect
+          (acp--fail-pending-requests :client client :event event)
+        (dolist (handler (map-elt client :disconnect-handlers))
+          (condition-case-unless-debug err
+              (funcall handler detail)
+            (error
+             (acp--log client "DISCONNECT HANDLER ERROR"
+                       "Failed with error: %S" err))))))))
+
+(defun acp--release-stderr-buffer (buffer)
+  "Kill BUFFER, an ended agent's stderr, once nothing writes to it."
+  (when (and (buffer-live-p buffer)
+             (not (process-live-p (get-buffer-process buffer))))
+    (kill-buffer buffer)))
 
 (defvar acp--shutdown-grace-period 5
   "Seconds `acp-shutdown' waits for the agent to exit before killing it.
@@ -421,6 +520,35 @@ the agent process exits."
           handlers)
     (map-put! client :error-handlers handlers)))
 
+(cl-defun acp-subscribe-to-disconnects (&key client on-disconnect buffer)
+  "Subscribe to CLIENT's agent process ending without `acp-shutdown'.
+
+ON-DISCONNECT is of the form: (lambda (detail))
+
+and invoked with BUFFER as current.  DETAIL says how the process ended,
+for example:
+
+  \"Adapter disconnected: exited abnormally with code 1 (exit 1)\"
+
+By then, everything the agent sent was routed and requests still in
+flight failed.  An ended client can't be restarted: shut it down and
+make a new one."
+  (unless client
+    (error ":client is required"))
+  (unless on-disconnect
+    (error ":on-disconnect is required"))
+  (let ((handlers (map-elt client :disconnect-handlers)))
+    (push (lambda (detail)
+            (with-temp-buffer ;; Fallback to a temp buffer
+              (with-current-buffer (or (when (buffer-live-p buffer)
+                                         buffer)
+                                       (when (buffer-live-p (map-elt client :context-buffer))
+                                         (map-elt client :context-buffer))
+                                       (current-buffer))
+                (funcall on-disconnect detail))))
+          handlers)
+    (map-put! client :disconnect-handlers handlers)))
+
 (cl-defun acp-shutdown (&key client)
   "Shutdown ACP CLIENT and release resources.
 
@@ -430,6 +558,7 @@ never started) is still fully released.  Safe to call repeatedly."
   (unless client
     (error ":client is required"))
   (map-put! client :error-handlers nil)
+  (map-put! client :disconnect-handlers nil)
   (map-put! client :notification-handlers nil)
   (map-put! client :request-handlers nil)
   (map-put! client :pending-requests nil)

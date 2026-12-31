@@ -57,7 +57,10 @@ When EXIT is non-nil, run the process sentinel after inserting CHUNKS."
               (insert chunk)))
           (when exit
             (cl-letf (((symbol-function 'process-status)
-                       (lambda (_process) 'exit)))
+                       (lambda (_process) 'exit))
+                      ((symbol-function 'process-exit-status)
+                       (lambda (_process) 0))
+                      ((symbol-function 'process-id) #'ignore))
               (funcall sentinel nil "finished\n")))
           (nreverse received))
       (when (buffer-live-p stderr-buffer)
@@ -180,6 +183,155 @@ When EXIT is non-nil, run the process sentinel after inserting CHUNKS."
                            :client client :notification '((:method . "session/cancel"))))
             (should (eq process (map-elt client :process)))))
       (acp-shutdown :client client))))
+
+(defun acp-test--wait-until (predicate)
+  "Fail unless PREDICATE holds within 5 seconds of running timers."
+  (with-timeout (5 (ert-fail "Timed out"))
+    (while (not (funcall predicate))
+      (accept-process-output nil 0.01))))
+
+(defun acp-test--diagnostics ()
+  "Return the diagnostics buffer's text, or nil if there is none."
+  (when-let* ((buffer (get-buffer acp--diagnostics-buffer-name)))
+    (with-current-buffer buffer
+      (buffer-string))))
+
+(defmacro acp-test--with-agent (script &rest body)
+  "Run BODY with CLIENT bound to a client whose agent is shell SCRIPT.
+
+DISCONNECTS is bound to what its disconnect handler received."
+  (declare (indent 1))
+  `(let* ((acp-logging-enabled nil)
+          (disconnects nil)
+          (client (acp-make-client :command "sh"
+                                   :command-params (list "-c" ,script))))
+     (acp-subscribe-to-disconnects
+      :client client
+      :on-disconnect (lambda (detail) (push detail disconnects)))
+     (unwind-protect
+         (progn ,@body)
+       (acp-shutdown :client client))))
+
+(ert-deftest acp-test-exit-keeps-stderr-and-fails-requests ()
+  "Report an agent's exit once, with its stderr, after its requests failed."
+  (acp-test--with-agent "read line; echo 'crash marker 7' >&2; exit 7"
+    (let ((failure nil))
+      (acp-send-request :client client
+                        :request '((:method . "initialize"))
+                        :on-failure (lambda (acp-error _raw-message)
+                                      (should-not disconnects)
+                                      (setq failure acp-error)))
+      (acp-test--wait-until (lambda () disconnects))
+      (should (string-match-p "Agent process ended" (map-elt failure 'message)))
+      (should (equal (length disconnects) 1))
+      (should (string-match-p "\\`Adapter disconnected: .*(exit 7)\\'"
+                              (seq-first disconnects)))
+      (acp-test--wait-until
+       (lambda () (string-match-p "(exit 7)\ncrash marker 7\n"
+                                  (or (acp-test--diagnostics) ""))))
+      ;; Its stderr buffer goes with it.
+      (acp-test--wait-until
+       (lambda () (not (get-buffer (format "acp-client-stderr(sh)-%s"
+                                           (map-elt client :instance-count)))))))))
+
+(ert-deftest acp-test-stderr-after-exit-is-kept ()
+  "Keep stderr written by a child of the agent once the agent exited."
+  (acp-test--with-agent "(sleep 0.3; echo 'late marker' >&2) & exit 3"
+    (acp--start-client :client client)
+    (acp-test--wait-until (lambda () disconnects))
+    (should-not (string-search "late marker" (acp-test--diagnostics)))
+    (acp-test--wait-until
+     (lambda () (string-search "late marker" (acp-test--diagnostics))))))
+
+(ert-deftest acp-test-final-response-precedes-exit ()
+  "Complete a request answered right before the agent exits."
+  (acp-test--with-agent
+      "read line; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}'"
+    (let ((replies nil)
+          (failure nil))
+      (acp-send-request :client client
+                        :request '((:method . "initialize"))
+                        :on-success (lambda (acp-response) (push acp-response replies))
+                        :on-failure (lambda (acp-error _raw-message)
+                                      (setq failure acp-error)))
+      (acp-test--wait-until (lambda () disconnects))
+      (should (equal replies '(((ok . t)))))
+      (should-not failure))))
+
+(ert-deftest acp-test-queued-response-survives-exit ()
+  "Route every queued message before failing requests, however slow."
+  (acp-test--with-agent
+      "read line; i=0
+while [ $i -lt 20 ]; do
+  echo '{\"jsonrpc\":\"2.0\",\"method\":\"tick\",\"params\":{}}'; i=$((i+1))
+done
+echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'"
+    (let ((acp-drain-time-budget 0.001)
+          (ticks 0)
+          (replied nil)
+          (failure nil))
+      (acp-subscribe-to-notifications
+       :client client
+       :on-notification (lambda (_notification)
+                          (setq ticks (1+ ticks))
+                          (sleep-for 0.002)))
+      (acp-send-request :client client
+                        :request '((:method . "initialize"))
+                        :on-success (lambda (_acp-response) (setq replied t))
+                        :on-failure (lambda (acp-error _raw-message)
+                                      (setq failure acp-error)))
+      (acp-test--wait-until (lambda () disconnects))
+      (should (= ticks 20))
+      (should replied)
+      (should-not failure))))
+
+(ert-deftest acp-test-replaced-process-exit-leaves-client-alone ()
+  "Fail nothing when a process the client no longer uses exits."
+  (acp-test--with-agent "cat"
+    (acp--start-client :client client)
+    (let ((process (map-elt client :process))
+          (pending '((123 . ((:on-failure . ignore))))))
+      (map-put! client :process nil)
+      (map-put! client :pending-requests pending)
+      (let ((pid (process-id process)))
+        (delete-process process)
+        (acp-test--wait-until
+         (lambda () (string-search (format "pid=%s " pid)
+                                   (or (acp-test--diagnostics) "")))))
+      (should (eq (map-elt client :pending-requests) pending))
+      (should-not disconnects))))
+
+(ert-deftest acp-test-shutdown-is-not-a-disconnect ()
+  "Tell disconnect handlers nothing when the client is shut down."
+  (acp-test--with-agent "cat"
+    (acp--start-client :client client)
+    (let ((process (map-elt client :process)))
+      (acp-shutdown :client client)
+      (acp-test--wait-until (lambda () (not (process-live-p process))))
+      (accept-process-output nil 0.05)
+      (should-not disconnects))))
+
+(ert-deftest acp-test-stderr-and-diagnostics-are-bounded ()
+  "Keep only the end of a long stderr, and of the diagnostics."
+  (acp-test--with-agent "cat"
+    (acp--start-client :client client)
+    (with-current-buffer (format "acp-client-stderr(sh)-%s"
+                                 (map-elt client :instance-count))
+      (insert (make-string (* 2 acp--stderr-max-chars) ?x) "end")
+      (should (= (buffer-size) acp--stderr-max-chars))
+      (should (string-suffix-p "xend" (buffer-string))))
+    (acp--log-diagnostic (make-string (* 2 acp--diagnostics-max-chars) ?y))
+    (should (= (length (acp-test--diagnostics)) acp--diagnostics-max-chars))))
+
+(ert-deftest acp-test-nonterminal-event-keeps-stderr ()
+  "Keep reading stderr after an event that doesn't end the process."
+  (acp-test--with-agent "cat"
+    (acp--start-client :client client)
+    (let ((process (map-elt client :process)))
+      (funcall (process-sentinel process) process "run\n")
+      (should (get-buffer (format "acp-client-stderr(sh)-%s"
+                                  (map-elt client :instance-count))))
+      (should-not disconnects))))
 
 (ert-deftest acp-test-shutdown-releases-client-whose-process-exited ()
   "Release handlers and buffers even when the process already exited."
