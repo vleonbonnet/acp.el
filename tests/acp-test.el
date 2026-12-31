@@ -164,6 +164,23 @@ When EXIT is non-nil, run the process sentinel after inserting CHUNKS."
       (accept-process-output nil 0.05))
     client))
 
+(ert-deftest acp-test-ended-client-is-not-restarted ()
+  "Signal an error rather than start an agent nobody initialized."
+  (let ((client (acp-make-client :command "sh" :command-params '("-c" "exit 7"))))
+    (unwind-protect
+        (progn
+          (acp--start-client :client client)
+          (let ((process (map-elt client :process)))
+            (with-timeout (2 (ert-fail "Agent did not exit"))
+              (while (process-live-p process)
+                (accept-process-output nil 0.01)))
+            (should-error (acp-send-request
+                           :client client :request '((:method . "session/prompt"))))
+            (should-error (acp-send-notification
+                           :client client :notification '((:method . "session/cancel"))))
+            (should (eq process (map-elt client :process)))))
+      (acp-shutdown :client client))))
+
 (ert-deftest acp-test-shutdown-releases-client-whose-process-exited ()
   "Release handlers and buffers even when the process already exited."
   (let ((client (acp-test--exited-client)))

@@ -132,8 +132,10 @@ the error is logged."
   (unless (executable-find (map-elt client :command)
                            (file-remote-p default-directory))
     (error "\"%s\" command line utility not found.  Please install it" (map-elt client :command)))
-  (when (acp--client-started-p client)
-    (error "Client already started"))
+  ;; Also refused once its process ended: the agent replacing it would
+  ;; get its first request without ever being initialized.
+  (when (map-elt client :process)
+    (error "ACP client already started; initialize a new client before resuming"))
   (let* ((coding-system-for-read 'utf-8-unix)
          (coding-system-for-write 'utf-8-unix)
          (pending-input "")
